@@ -32,11 +32,14 @@ def network_mod(vector_mod):
 def test_parse_swow(cur_dir):
     file = os.path.join(cur_dir, "mini-swow.csv")
     graph = narsche.read_swow(file)
+    # graph = narsche.read_swow(file, streaming=False)
+    # graph = narsche.read_swow(file, streaming=True)
 
 
 def test_parse_conceptnet(cur_dir):
     file = os.path.join(cur_dir, "mini-conceptnet.csv")
-    graph = narsche.read_conceptnet(file)
+    graph = narsche.read_conceptnet(file, streaming=False)
+    graph = narsche.read_conceptnet(file, streaming=True)
     '''
     file = os.path.join(cur_dir, "mini-conceptnet.csv")
     graph = narsche.read_conceptnet(file, gz=False)
@@ -54,6 +57,8 @@ def test_topic_identification(vector_mod, example_words):
 
 def test_read_vector(cur_dir):
     file = os.path.join(cur_dir, "sample-vectors.txt")
+    narsche.read_vectors(file, streaming=False)
+    narsche.read_vectors(file, streaming=True)
     # assert isinstance(vector_mod, narsche.VectorModel)
 
 

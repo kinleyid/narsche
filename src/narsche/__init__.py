@@ -73,8 +73,25 @@ def identify_topic(words, return_scores=False):
         out = topic
     return out
 
+def _read_txt_file(filepath, encoding='utf-8', gz=False, streaming=False, skip_lines=0):
+    if gz:
+        open_fn = gzip.open
+    else:
+        open_fn = open
+    if streaming:
+        def _gen():
+            with open_fn(filepath, 'rt', encoding=encoding) as f:
+                for _ in range(skip_lines):
+                    next(f, None)
+                for line in f:
+                    yield line.rstrip('\n')
+        return _gen()
+    else:
+        with open(filepath, 'rt', encoding=encoding) as f:
+            lines = f.read().splitlines()
+        return lines[skip_lines:]
 
-def read_vectors(file, encoding="utf-8", normalize=True):
+def read_vectors(file, encoding="utf-8", normalize=True, streaming=False):
     """
     Create vector model from text file containing word vectors.
 
@@ -86,6 +103,8 @@ def read_vectors(file, encoding="utf-8", normalize=True):
         The encoding to use when reading the text file. The default is "utf-8".
     normalize : bool, optional
         Specifies whether to normalize the vectors for cosine similarity computation. Can be skipped for speed if vectors are already normalized. The default is True.
+    streaming : bool, optional
+        Specifies whether to process each line of the file as it's read (streaming=True) or to read all lines first and then process them (streaming=False). The defualt is False.
 
     Returns
     -------
@@ -93,45 +112,29 @@ def read_vectors(file, encoding="utf-8", normalize=True):
         A vector model based on the embeddings in the text file.
     """
 
-    with open(file) as f:
-        lines = f.readlines()
-    model = parse_vectors(lines, normalize=normalize)
-    return model
-
-def parse_vectors(lines, normalize=True):
-    """
-    Parse a list of strings containing word embeddings.
-
-    Parameters
-    ----------
-    lines : list of str
-        List of strings, e.g., from readlines().
-    normalize : bool, optional
-        Specifies whether to normalize the vectors for cosine similarity computation. Can be skipped for speed if vectors are already normalized. The default is True.
-
-    Returns
-    -------
-    model : VectorModel
-        A vector model based on the embeddings in the text.
-    """
-    
     words = []
     vectors = []
-    for line in tqdm(lines, desc='Parsing vectors'):
-        # First item in space-delimited line is token, remaining items are vector elements
-        split_line = line.rstrip("\n").split(" ")
-        words.append(split_line[0])
-        # Normalize vector for fast dot product-based cosine similarity computation
-        vector = np.asarray(split_line[1:]).astype(np.float32)
-        # vector /= np.linalg.norm(vector)
+    for line in tqdm(_read_txt_file(file, streaming=streaming), desc='Parsing lines'):
+        # Parse vector
+        word, vector = _parse_vector_line(line)
+        # Accumulate
+        words.append(word)
         vectors.append(vector)
     vectors = np.array(vectors)
     if normalize:
+        # Normalize vector for fast dot product-based cosine similarity computation
         norms = np.linalg.norm(vectors, axis=1, keepdims=True)
         vectors /= norms
     return words, vectors
 
-def read_conceptnet(path):
+def _parse_vector_line(line):
+    # First item in space-delimited line is token, remaining items are vector elements
+    split_line = line.rstrip("\n").split(" ")
+    word = split_line[0]
+    vector = np.asarray(split_line[1:]).astype(np.float32)
+    return word, vector
+
+def read_conceptnet(path, streaming=False):
     """
     Read raw ConceptNet assertions. They can be downloaded from https://s3.amazonaws.com/conceptnet/downloads/2019/edges/conceptnet-assertions-5.7.0.csv.gz.
 
@@ -139,6 +142,8 @@ def read_conceptnet(path):
     ----------
     path : path-like
         Path to assertions.
+    streaming : bool, optional
+        Specifies whether to process each line of the file as it's read (streaming=True) or to read all lines first and then process them (streaming=False). The defualt is False.
 
     Returns
     -------
@@ -150,51 +155,60 @@ def read_conceptnet(path):
     path = pathlib.Path(path)
     file, ext = os.path.splitext(path)
     if ext == '.gz':
-        fopen = gzip.open
+        gz = True
     elif ext == '.csv':
-        fopen = open
+        gz = False
     else:
         raise ValueError('Extension is "%s", which is neither .gz nor .csv. Unsure how to read this file.' % ext)
-    with fopen(path, 'rt', encoding='utf-8') as f:
-        lines = f.readlines()
     G = nx.Graph()
     # loop over lines
-    for line in tqdm(lines, desc='Parsing lines'):
-        ### Parse relation
-        # split by tab
-        cols = line.split('\t')
-        # get relation
-        relation = cols[1].split('/')[-1]
-        # ExternalURL is a pseudo-relation; therefore skip
-        if relation == 'ExternalURL':
+    for line in tqdm(_read_txt_file(path, gz=gz, streaming=streaming), desc='Parsing lines'):
+        # Parse relation
+        out = _parse_conceptnet_line(line)
+        if out is None:
             continue
-        # columns 2 and 3 are URIs
-        segmented_uris = [uri.split('/') for uri in cols[2:4]]
-        # get languages
-        langs = [segs[2] for segs in segmented_uris]
-        # Enforce language
-        if not all(lang == 'en' for lang in langs):
-            continue
-        # get node types
-        node_types = [segs[1] for segs in segmented_uris]
-        # both must be concepts
-        if not all(node_type == 'c' for node_type in node_types):
-            continue
-        # get words
-        words = [segs[3] for segs in segmented_uris]
-        # only examine single words (no underscore)
-        if not all(('_' not in word) for word in words):
-            continue
-        # get weight by parsing json from final column
-        weight = json.loads(cols[-1])['weight']
-        
-        ### store in graph
-        # already in graph? If not, default to 0 weight
-        prev_weight = G.get_edge_data(*words, default={'weight': 0})['weight']
-        # add weights across relation types
-        new_weight = weight + prev_weight
-        G.add_edge(*words, weight=new_weight)
+        else:
+            words, weight = out
+            # store in graph (sum weights across relation types)
+            _update_edge(G, words, weight, mode='sum')
     return G
+
+def _update_edge(graph, nodes, weight, mode, weight_name='weight'):
+    prev_weight = graph.get_edge_data(*nodes, default={weight_name: 0})[weight_name]
+    if mode == 'sum':
+        new_weight = weight + prev_weight
+    elif mode == 'max':
+        new_weight = max(prev_weight, weight)
+    graph.add_edge(*nodes, weight=new_weight)
+
+def _parse_conceptnet_line(line):
+    # split by tab
+    cols = line.split('\t')
+    # get relation
+    relation = cols[1].split('/')[-1]
+    # ExternalURL is a pseudo-relation; therefore skip
+    if relation == 'ExternalURL':
+        return None
+    # columns 2 and 3 are URIs
+    segmented_uris = [uri.split('/') for uri in cols[2:4]]
+    # get languages
+    langs = [segs[2] for segs in segmented_uris]
+    # Enforce language
+    if not all(lang == 'en' for lang in langs):
+        return None
+    # get node types
+    node_types = [segs[1] for segs in segmented_uris]
+    # both must be concepts
+    if not all(node_type == 'c' for node_type in node_types):
+        return None
+    # get words
+    words = [segs[3] for segs in segmented_uris]
+    # only examine single words (no underscore)
+    if not all(('_' not in word) for word in words):
+        return None
+    # get weight by parsing json from final column
+    weight = json.loads(cols[-1])['weight']
+    return words, weight
 
 def read_swow(path):
     """
@@ -220,13 +234,17 @@ def read_swow(path):
         raise ValueError('File does not match the expected format. Make sure to use the file "strength.SWOW-EN.R1.20180827.csv" from https://smallworldofwords.org/en/project/research')
     G = nx.Graph()
     for line in tqdm(lines[1:], desc='Parsing lines'):
-        elems = line.split('\t')
-        word_pair = elems[:2]
-        weight = float(elems[4])
-        prev_weight = G.get_edge_data(*word_pair, default={'weight': 0})['weight']
-        if weight > prev_weight:
-            G.add_edge(*word_pair, weight=weight)
+        # Parse line
+        words, weight = _parse_swow_line(line)
+        # Update edge (retain max weight)
+        _update_edge(G, words, weight, mode='max')
     return G
+
+def _parse_swow_line(line):
+    elems = line.split('\t')
+    words = elems[:2]
+    weight = float(elems[4])
+    return words, weight
 
 class Model:
     def save(self, path):
