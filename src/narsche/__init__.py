@@ -1,9 +1,6 @@
-import pickle
 import numpy as np
-from wordfreq import word_frequency
 from collections import Counter
 import networkx as nx
-import spacy
 import sys
 import gzip
 from tqdm import tqdm
@@ -52,6 +49,7 @@ def identify_topic(words, return_scores=False):
     scores : dict
         TF-IDF scores for each word.
     """
+    from wordfreq import word_frequency
 
     bag = set(words)  # unique words
     # get term frequency
@@ -87,7 +85,7 @@ def _read_txt_file(filepath, encoding='utf-8', gz=False, streaming=False, skip_l
                     yield line.rstrip('\n')
         return _gen()
     else:
-        with open(filepath, 'rt', encoding=encoding) as f:
+        with open_fn(filepath, 'rt', encoding=encoding) as f:
             lines = f.read().splitlines()
         return lines[skip_lines:]
 
@@ -136,7 +134,7 @@ def _parse_vector_line(line):
 
 def read_conceptnet(path, streaming=False):
     """
-    Read raw ConceptNet assertions. They can be downloaded from https://s3.amazonaws.com/conceptnet/downloads/2019/edges/conceptnet-assertions-5.7.0.csv.gz.
+    Read raw ConceptNet assertions, either from .csv or .gz format. They can be downloaded from https://s3.amazonaws.com/conceptnet/downloads/2019/edges/conceptnet-assertions-5.7.0.csv.gz.
 
     Parameters
     ----------
@@ -248,6 +246,7 @@ def _parse_swow_line(line):
 
 class Model:
     def save(self, path):
+        import pickle
         path = pathlib.Path(path)
         file, ext = os.path.splitext(path)
         if ext == '':
@@ -263,6 +262,7 @@ class Model:
 
     @classmethod
     def load(cls, path):
+        import pickle
         path = pathlib.Path(path)
         file, ext = os.path.splitext(path)
         if ext == '':
@@ -575,7 +575,7 @@ class Tokenizer:
         spacy_model : str, optional
             Spacy model to use for tokenization. The default is "en_core_web_sm".
         """
-
+        import spacy
         self.nlp = spacy.load(spacy_model)
 
     def tokenize(
@@ -616,7 +616,7 @@ class Tokenizer:
             if rm_stops and tok.is_stop:
                 keep_word = False
 
-            if only_content and tok.pos_ not in ("NOUN", "VERB", "ADJ", "ADV"):
+            if only_content and not self.is_content(tok):
                 keep_word = False
 
             if keep_word:
@@ -632,9 +632,25 @@ class Tokenizer:
                 tokenized.append(word)
 
         return tokenized
+    
+    def is_content(self, token):
+        """
+        Check whether a token (returned by a spaCy model) is a content word.
+
+        Parameters
+        ----------
+        token : spacy.tokens.token.Token
+            A token (i.e. an element of a spaCy doc returned by nlp()).
+
+        Returns
+        -------
+        bool
+            Whether the token is a content word.
+        """
+        return token.pos_ in ("NOUN", "VERB", "ADJ", "ADV")
 
 
-def schematicity(words, model, method, topic=None, pairs=None, lex_size=None, n_jobs=1):
+def schematicity(words, model, method, topic=None, pairs=None, lex_size=None, n_jobs=1, verbose=True):
     """
     Compute schematicity using a variety of methods
 
@@ -654,6 +670,8 @@ def schematicity(words, model, method, topic=None, pairs=None, lex_size=None, n_
         For on-topic-ppn, this parameter is passed to the .get_lexicon() method of the model. Ignored for other methods. The default value is None.
     n_jobs : int
         For the pairwise-relatedness measure, this argument can be used to parallelize cosine similarity computations. This is intented to accelerate pairwise efficiency calculations for network models. The default value is 1 (no parallelization).
+    verbose : bool
+        If True, show a progress bar (if applicable).
 
     Returns
     -------
@@ -714,7 +732,7 @@ def schematicity(words, model, method, topic=None, pairs=None, lex_size=None, n_
 
     elif method == "topic-relatedness":
         sims = []
-        for word in tqdm(words, desc='Computing sim.'):
+        for word in tqdm(words, desc='Computing sim.', disable=not verbose):
             sim = model.compute_sim(word, topic)
             sims.append(sim)
         return np.mean(sims)
@@ -729,7 +747,7 @@ def schematicity(words, model, method, topic=None, pairs=None, lex_size=None, n_
         sims = Parallel(n_jobs=n_jobs)(
             # delayed(self._single_permutation)(*perm)
             delayed(model.compute_sim)(*word_pair)
-            for word_pair in tqdm(word_pairs, desc='Computing sim.')
+            for word_pair in tqdm(word_pairs, desc='Computing sim.', disable=not verbose)
         )
         return np.mean(sims)
 
